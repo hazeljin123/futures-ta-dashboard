@@ -1,0 +1,90 @@
+name: 每日更新油脂油料技术分析看板
+
+# GitHub 云端每天自动抓取新浪期货日线 -> 重建 index.html -> commit 回 main。
+# 不依赖任何本地电脑是否开机。cron 用 UTC；北京时间 = UTC+8。
+on:
+  schedule:
+    # 17:10 / 20:10 北京时间（UTC 09:10 / 12:10）：收盘后日K陆续放出，双时点防延迟
+    - cron: '10 9 * * *'
+    - cron: '10 12 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ta-dashboard
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch + analyze with freshness retry
+        run: |
+          run_once () {
+            python fetch_data.py
+            python analyze.py
+          }
+          check_fresh () {
+            python - <<'PY'
+          import json, sys, datetime
+          today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d')
+          stale = []
+          for s in ['P0','Y0','OI0','M0','B0','RM0','LH0','JD0']:
+              try:
+                  t = open(f'data/{s}.json', encoding='utf-8').read()
+                  a = json.loads(t[t.index('['):t.rindex(']')+1])
+                  if a[-1]['d'] != today: stale.append(s)
+              except Exception:
+                  stale.append(s)
+          # 周末/非交易日：只要数据停在最近交易日即视为正常，用「全部品种日期一致」判定
+          dates = set()
+          for s in ['P0','Y0','OI0','M0','B0','RM0','LH0','JD0']:
+              try:
+                  t = open(f'data/{s}.json', encoding='utf-8').read()
+                  a = json.loads(t[t.index('['):t.rindex(']')+1])
+                  dates.add(a[-1]['d'])
+              except Exception: pass
+          if len(dates) > 1:
+              print(f'::warning::数据日期不一致 {dates}'); sys.exit(3)
+          print(f'数据日期: {dates} (今天 {today}, 缺口 {stale})')
+          PY
+          }
+          run_once
+          if ! check_fresh; then
+            echo "首轮有缺口，15 秒后重试一轮"
+            sleep 15
+            run_once
+            check_fresh || echo "::error::两轮后仍有数据缺口，本次推送的可能是上一交易日数据"
+          fi
+
+      - name: Guard - index.html sanity
+        run: |
+          test -s index.html || { echo "::error::index.html 为空"; exit 1; }
+          grep -q "__DATA_JSON__" index.html && { echo "::error::占位符未替换"; exit 1; }
+          wc -c index.html
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "数据无变化，跳过提交"
+          else
+            git commit -m "自动更新 $(date +'%Y-%m-%d %H:%M') 技术分析看板"
+            git push
+          fi
